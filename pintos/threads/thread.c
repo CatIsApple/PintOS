@@ -54,10 +54,10 @@ static long long user_ticks;	 /* # of timer ticks in user programs. */
 #define TIME_SLICE 4					/* # of timer ticks to give each thread. */
 static unsigned thread_ticks; /* # of timer ticks since last yield. */
 
-/* If false (default), use round-robin scheduler.
-	 If true, use multi-level feedback queue scheduler.
-	 Controlled by kernel command-line option "-o mlfqs". */
+/* -mlfqs selects the 4.4BSD scheduler instead of priority donation. */
 bool thread_mlfqs;
+static struct list mlfqs_threads; /* All live threads except idle. */
+static fixed_t load_avg;
 
 static void kernel_thread(thread_func *, void *aux);
 
@@ -82,6 +82,25 @@ static tid_t allocate_tid(void);
 // Because the gdt will be setup after the thread_init, we should
 // setup temporal gdt first.
 static uint64_t gdt[3] = {0, 0x00af9a000000ffff, 0x00cf92000000ffff};
+
+/* 스레드별 타임 슬라이스와 무관하게 시스템 전체의 틱을 기준으로 갱신한다. */
+static void
+mlfqs_tick(struct thread *curr)
+{
+	if (curr != idle_thread)
+		curr->recent_cpu += FP_ONE;
+	if (timer_ticks() % TIMER_FREQ != 0)
+		return;
+
+	int ready = list_size(&ready_list) + (curr != idle_thread);
+	load_avg = (59 * (int64_t) load_avg + fp_from_int(ready)) / 60;
+	fixed_t decay = fp_div(2 * load_avg, 2 * load_avg + FP_ONE);
+	for (struct list_elem *e = list_begin(&mlfqs_threads);
+	     e != list_end(&mlfqs_threads); e = list_next(e)) {
+		struct thread *t = list_entry(e, struct thread, mlfqs_elem);
+		t->recent_cpu = fp_mul(decay, t->recent_cpu) + fp_from_int(t->nice);
+	}
+}
 
 /* Initializes the threading system by transforming the code
 	 that's currently running into a thread.  This can't work in
@@ -118,6 +137,10 @@ void thread_init(void)
 	initial_thread = running_thread();
 	init_thread(initial_thread, "main", PRI_DEFAULT);
 	initial_thread->status = THREAD_RUNNING;
+	if (thread_mlfqs) {
+		list_init(&mlfqs_threads);
+		list_push_back(&mlfqs_threads, &initial_thread->mlfqs_elem);
+	}
 	initial_thread->tid = allocate_tid();
 }
 
@@ -152,6 +175,9 @@ void thread_tick(void)
 #endif
 	else
 		kernel_ticks++;
+
+	if (thread_mlfqs)
+		mlfqs_tick(t);
 
 	/* Enforce preemption. */
 	if (++thread_ticks >= TIME_SLICE)
@@ -206,6 +232,12 @@ tid_t thread_create(const char *name, int priority,
 
 	/* The new thread may exit as soon as it runs. */
 	enum intr_level old_level = intr_disable();
+	if (thread_mlfqs && function != idle) {
+		struct thread *parent = thread_current();
+		t->nice = parent->nice;
+		t->recent_cpu = parent->recent_cpu;
+		list_push_back(&mlfqs_threads, &t->mlfqs_elem);
+	}
 	thread_unblock(t);
 	thread_preempt_if_needed();
 	intr_set_level(old_level);
@@ -305,6 +337,8 @@ void thread_exit(void)
 	/* Just set our status to dying and schedule another process.
 		 We will be destroyed during the call to schedule_tail(). */
 	intr_disable();
+	if (thread_mlfqs && thread_current() != idle_thread)
+		list_remove(&thread_current()->mlfqs_elem);
 	do_schedule(THREAD_DYING);
 	NOT_REACHED();
 }
@@ -402,30 +436,26 @@ int thread_get_priority(void)
 }
 
 /* Sets the current thread's nice value to NICE. */
-void thread_set_nice(int nice UNUSED)
+void thread_set_nice(int nice)
 {
-	/* TODO: Your implementation goes here */
+	ASSERT(nice >= -20 && nice <= 20);
+	thread_current()->nice = nice;
 }
 
-/* Returns the current thread's nice value. */
 int thread_get_nice(void)
 {
-	/* TODO: Your implementation goes here */
-	return 0;
+	return thread_current()->nice;
 }
 
-/* Returns 100 times the system load average. */
+/* Return the nearest integer to 100 times each fixed-point value. */
 int thread_get_load_avg(void)
 {
-	/* TODO: Your implementation goes here */
-	return 0;
+	return fp_hundredths(load_avg);
 }
 
-/* Returns 100 times the current thread's recent_cpu value. */
 int thread_get_recent_cpu(void)
 {
-	/* TODO: Your implementation goes here */
-	return 0;
+	return fp_hundredths(thread_current()->recent_cpu);
 }
 
 /* Idle thread.  Executes when no other thread is ready to run.

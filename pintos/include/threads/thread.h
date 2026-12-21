@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "threads/fixed-point.h"
 #include "threads/interrupt.h"
 #ifdef VM
 #include "vm/vm.h"
@@ -95,6 +96,11 @@ struct thread {
 	struct list held_locks;             /* Locks contributing donations. */
 	struct lock *waiting_lock;          /* Lock currently blocking this thread. */
 
+	/* MLFQS keeps blocked threads in the accounting list as well. */
+	int nice;
+	fixed_t recent_cpu;
+	struct list_elem mlfqs_elem;
+
 	/* Shared between thread.c and synch.c. */
 	struct list_elem elem;              /* List element. */
 	int64_t awake_tick;                 /* What tick to release block and return to READY */
@@ -113,9 +119,9 @@ struct thread {
 	unsigned magic;                     /* Detects stack overflow. */
 };
 
-/* If false (default), use round-robin scheduler.
+/* If false (default), use priority scheduling with donation.
    If true, use multi-level feedback queue scheduler.
-   Controlled by kernel command-line option "-o mlfqs". */
+   Controlled by kernel command-line option "-mlfqs". */
 extern bool thread_mlfqs;
 
 void thread_init (void);
