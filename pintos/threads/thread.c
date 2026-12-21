@@ -175,11 +175,7 @@ void thread_print_stats(void)
 	 before thread_create() returns.  Contrariwise, the original
 	 thread may run for any amount of time before the new thread is
 	 scheduled.  Use a semaphore or some other form of
-	 synchronization if you need to ensure ordering.
-
-	 The code provided sets the new thread's `priority' member to
-	 PRIORITY, but no actual priority scheduling is implemented.
-	 Priority scheduling is the goal of Problem 1-3. */
+	 synchronization if you need to ensure ordering. */
 tid_t thread_create(const char *name, int priority,
 										thread_func *function, void *aux)
 {
@@ -208,12 +204,11 @@ tid_t thread_create(const char *name, int priority,
 	t->tf.cs = SEL_KCSEG;
 	t->tf.eflags = FLAG_IF;
 
-	/* Add to run queue. */
+	/* The new thread may exit as soon as it runs. */
+	enum intr_level old_level = intr_disable();
 	thread_unblock(t);
-
-	if (t->priority > thread_current()->priority) {
-		thread_yield();
-	}
+	thread_preempt_if_needed();
+	intr_set_level(old_level);
 
 	return tid;
 }
@@ -331,27 +326,72 @@ void thread_yield(void)
 	intr_set_level(old_level);
 }
 
-/* Sets the current thread's priority to NEW_PRIORITY. */
+/* 락 소유자가 다른 락을 기다리면 같은 우선순위를 연쇄적으로 전달한다.
+   이미 충분히 높아진 소유자를 만나면 순환 대기에서도 탐색이 끝난다. */
+void thread_donate_priority(void)
+{
+	ASSERT(intr_get_level() == INTR_OFF);
+	struct thread *donor = thread_current();
+	struct lock *lock = donor->waiting_lock;
+
+	while (lock != NULL && lock->holder != NULL) {
+		struct thread *holder = lock->holder;
+		if (holder->priority >= donor->priority)
+			break;
+		holder->priority = donor->priority;
+		if (holder->status == THREAD_READY) {
+			list_remove(&holder->elem);
+			list_insert_ordered(&ready_list, &holder->elem, cmp_priority, NULL);
+			break;
+		}
+		lock = holder->waiting_lock;
+	}
+}
+
+/* 기부를 별도로 복사하지 않고 보유 중인 락의 실제 대기자만 반영한다. */
+void thread_refresh_priority(void)
+{
+	ASSERT(intr_get_level() == INTR_OFF);
+	if (thread_mlfqs)
+		return;
+
+	struct thread *curr = thread_current();
+	curr->priority = curr->base_priority;
+	for (struct list_elem *e = list_begin(&curr->held_locks);
+	     e != list_end(&curr->held_locks); e = list_next(e)) {
+		struct lock *lock = list_entry(e, struct lock, held_elem);
+		struct list *waiters = &lock->semaphore.waiters;
+		for (struct list_elem *w = list_begin(waiters); w != list_end(waiters); w = list_next(w)) {
+			struct thread *waiter = list_entry(w, struct thread, elem);
+			if (waiter->priority > curr->priority)
+				curr->priority = waiter->priority;
+		}
+	}
+}
+
+/* 우선순위 변경이나 대기 해제 후 최고 우선순위의 준비 스레드에 양보한다. */
+void thread_preempt_if_needed(void)
+{
+	ASSERT(intr_get_level() == INTR_OFF);
+	if (list_empty(&ready_list))
+		return;
+	struct thread *first = list_entry(list_front(&ready_list), struct thread, elem);
+	if (first->priority > thread_current()->priority) {
+		if (intr_context())
+			intr_yield_on_return();
+		else
+			thread_yield();
+	}
+}
+
 void thread_set_priority(int new_priority)
 {
-	enum intr_level old_level;
-	old_level = intr_disable();
-	
-	// 리스트가 안 비어있을 때
-	thread_current()->priority = new_priority;
-	if (!list_empty(&ready_list)) {
-			
-		// ready 리스트의 첫 스레드를 갖고와서 우선순위를 읽음
-		// list_head가 아니라 list_front인 이유는 리스트의 머리(와 꼬리)가 센티넬(가짜 요소)이기 때문임
-		struct list_elem *first_elem = list_front(&ready_list);
-		struct thread *first_t = list_entry(first_elem, struct thread, elem);
-
-		// 바꾼 우선순위가 맨 앞의 우선순위보다 작으면 양보
-		if (new_priority < (first_t->priority)) {
-			thread_yield();
-		}
-
-	}
+	if (thread_mlfqs)
+		return;
+	enum intr_level old_level = intr_disable();
+	thread_current()->base_priority = new_priority;
+	thread_refresh_priority();
+	thread_preempt_if_needed();
 	intr_set_level(old_level);
 }
 
@@ -498,7 +538,8 @@ init_thread(struct thread *t, const char *name, int priority)
 	t->status = THREAD_BLOCKED;
 	strlcpy(t->name, name, sizeof t->name);
 	t->tf.rsp = (uint64_t)t + PGSIZE - sizeof(void *);
-	t->priority = priority;
+	t->priority = t->base_priority = priority;
+	list_init(&t->held_locks);
 	t->magic = THREAD_MAGIC;
 }
 

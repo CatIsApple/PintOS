@@ -66,7 +66,11 @@ sema_down (struct semaphore *sema) {
 
 	old_level = intr_disable ();
 	while (sema->value == 0) {
-		list_push_back (&sema->waiters, &thread_current ()->elem);
+		struct thread *curr = thread_current ();
+		list_push_back (&sema->waiters, &curr->elem);
+		/* 깨어난 뒤 다른 스레드가 먼저 락을 잡았다면 새 소유자에게 다시 기부한다. */
+		if (curr->waiting_lock != NULL)
+			thread_donate_priority ();
 		thread_block ();
 	}
 	sema->value--;
@@ -105,23 +109,17 @@ sema_try_down (struct semaphore *sema) {
 void
 sema_up (struct semaphore *sema) {
 	enum intr_level old_level;
-	struct thread *unblock_th = NULL;
 
 	ASSERT (sema != NULL);
 
 	old_level = intr_disable ();
-	if (!list_empty (&sema->waiters)){
-		list_sort(&sema->waiters, cmp_priority, NULL); // 정렬 후 unblock.
-		unblock_th = list_entry(list_pop_front(&sema->waiters), struct thread, elem);
-		thread_unblock (unblock_th);
+	if (!list_empty (&sema->waiters)) {
+		list_sort (&sema->waiters, cmp_priority, NULL);
+		thread_unblock (list_entry (list_pop_front (&sema->waiters), struct thread, elem));
 	}
 	sema->value++;
-	
+	thread_preempt_if_needed ();
 	intr_set_level (old_level);
-	if ((unblock_th != NULL) && (unblock_th->priority > thread_current()->priority)) {
-		
-		thread_yield();
-	}
 }
 
 static void sema_test_helper (void *sema_);
@@ -182,6 +180,18 @@ lock_init (struct lock *lock) {
 	sema_init (&lock->semaphore, 1);
 }
 
+/* 락 획득과 소유자 등록 사이에는 다른 스레드가 개입할 수 없다. */
+static void
+lock_set_holder (struct lock *lock) {
+	struct thread *curr = thread_current ();
+	lock->holder = curr;
+	if (!thread_mlfqs) {
+		list_push_back (&curr->held_locks, &lock->held_elem);
+		if (!list_empty (&lock->semaphore.waiters))
+			thread_refresh_priority ();
+	}
+}
+
 /* Acquires LOCK, sleeping until it becomes available if
    necessary.  The lock must not already be held by the current
    thread.
@@ -196,8 +206,14 @@ lock_acquire (struct lock *lock) {
 	ASSERT (!intr_context ());
 	ASSERT (!lock_held_by_current_thread (lock));
 
+	enum intr_level old_level = intr_disable ();
+	struct thread *curr = thread_current ();
+	if (!thread_mlfqs)
+		curr->waiting_lock = lock;
 	sema_down (&lock->semaphore);
-	lock->holder = thread_current ();
+	curr->waiting_lock = NULL;
+	lock_set_holder (lock);
+	intr_set_level (old_level);
 }
 
 /* Tries to acquires LOCK and returns true if successful or false
@@ -213,9 +229,11 @@ lock_try_acquire (struct lock *lock) {
 	ASSERT (lock != NULL);
 	ASSERT (!lock_held_by_current_thread (lock));
 
+	enum intr_level old_level = intr_disable ();
 	success = sema_try_down (&lock->semaphore);
 	if (success)
-		lock->holder = thread_current ();
+		lock_set_holder (lock);
+	intr_set_level (old_level);
 	return success;
 }
 
@@ -230,8 +248,14 @@ lock_release (struct lock *lock) {
 	ASSERT (lock != NULL);
 	ASSERT (lock_held_by_current_thread (lock));
 
+	enum intr_level old_level = intr_disable ();
+	if (!thread_mlfqs) {
+		list_remove (&lock->held_elem);
+		thread_refresh_priority ();
+	}
 	lock->holder = NULL;
 	sema_up (&lock->semaphore);
+	intr_set_level (old_level);
 }
 
 /* Returns true if the current thread holds LOCK, false
