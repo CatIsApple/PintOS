@@ -83,23 +83,46 @@ static tid_t allocate_tid(void);
 // setup temporal gdt first.
 static uint64_t gdt[3] = {0, 0x00af9a000000ffff, 0x00cf92000000ffff};
 
+static void
+mlfqs_update_priority(struct thread *t)
+{
+	fixed_t priority = fp_from_int(PRI_MAX - 2 * t->nice) - t->recent_cpu / 4;
+	t->priority = fp_to_int(priority);
+	if (t->priority < PRI_MIN)
+		t->priority = PRI_MIN;
+	if (t->priority > PRI_MAX)
+		t->priority = PRI_MAX;
+}
+
 /* 스레드별 타임 슬라이스와 무관하게 시스템 전체의 틱을 기준으로 갱신한다. */
 static void
 mlfqs_tick(struct thread *curr)
 {
+	int64_t ticks = timer_ticks();
+	bool second = ticks % TIMER_FREQ == 0;
+	bool update_priorities = ticks % 4 == 0;
+	fixed_t decay = 0;
+
 	if (curr != idle_thread)
 		curr->recent_cpu += FP_ONE;
-	if (timer_ticks() % TIMER_FREQ != 0)
+	if (!second && !update_priorities)
 		return;
 
-	int ready = list_size(&ready_list) + (curr != idle_thread);
-	load_avg = (59 * (int64_t) load_avg + fp_from_int(ready)) / 60;
-	fixed_t decay = fp_div(2 * load_avg, 2 * load_avg + FP_ONE);
+	if (second) {
+		int ready = list_size(&ready_list) + (curr != idle_thread);
+		load_avg = (59 * (int64_t) load_avg + fp_from_int(ready)) / 60;
+		decay = fp_div(2 * load_avg, 2 * load_avg + FP_ONE);
+	}
 	for (struct list_elem *e = list_begin(&mlfqs_threads);
 	     e != list_end(&mlfqs_threads); e = list_next(e)) {
 		struct thread *t = list_entry(e, struct thread, mlfqs_elem);
-		t->recent_cpu = fp_mul(decay, t->recent_cpu) + fp_from_int(t->nice);
+		if (second)
+			t->recent_cpu = fp_mul(decay, t->recent_cpu) + fp_from_int(t->nice);
+		if (update_priorities)
+			mlfqs_update_priority(t);
 	}
+	if (update_priorities)
+		list_sort(&ready_list, cmp_priority, NULL);
 }
 
 /* Initializes the threading system by transforming the code
@@ -139,6 +162,7 @@ void thread_init(void)
 	initial_thread->status = THREAD_RUNNING;
 	if (thread_mlfqs) {
 		list_init(&mlfqs_threads);
+		mlfqs_update_priority(initial_thread);
 		list_push_back(&mlfqs_threads, &initial_thread->mlfqs_elem);
 	}
 	initial_thread->tid = allocate_tid();
@@ -176,8 +200,10 @@ void thread_tick(void)
 	else
 		kernel_ticks++;
 
-	if (thread_mlfqs)
+	if (thread_mlfqs) {
 		mlfqs_tick(t);
+		thread_preempt_if_needed();
+	}
 
 	/* Enforce preemption. */
 	if (++thread_ticks >= TIME_SLICE)
@@ -216,7 +242,7 @@ tid_t thread_create(const char *name, int priority,
 		return TID_ERROR;
 
 	/* Initialize thread. */
-	init_thread(t, name, priority);
+	init_thread(t, name, thread_mlfqs ? PRI_MIN : priority);
 	tid = t->tid = allocate_tid();
 
 	/* Call the kernel_thread if it scheduled.
@@ -236,6 +262,7 @@ tid_t thread_create(const char *name, int priority,
 		struct thread *parent = thread_current();
 		t->nice = parent->nice;
 		t->recent_cpu = parent->recent_cpu;
+		mlfqs_update_priority(t);
 		list_push_back(&mlfqs_threads, &t->mlfqs_elem);
 	}
 	thread_unblock(t);
@@ -439,7 +466,14 @@ int thread_get_priority(void)
 void thread_set_nice(int nice)
 {
 	ASSERT(nice >= -20 && nice <= 20);
-	thread_current()->nice = nice;
+	enum intr_level old_level = intr_disable();
+	struct thread *curr = thread_current();
+	curr->nice = nice;
+	if (thread_mlfqs) {
+		mlfqs_update_priority(curr);
+		thread_preempt_if_needed();
+	}
+	intr_set_level(old_level);
 }
 
 int thread_get_nice(void)
