@@ -326,22 +326,25 @@ void thread_yield(void)
 	intr_set_level(old_level);
 }
 
-/* 현재 스레드가 기다리는 락의 소유자에게 우선순위를 기부한다. */
+/* 락 소유자가 다른 락을 기다리면 같은 우선순위를 연쇄적으로 전달한다.
+   이미 충분히 높아진 소유자를 만나면 순환 대기에서도 탐색이 끝난다. */
 void thread_donate_priority(void)
 {
 	ASSERT(intr_get_level() == INTR_OFF);
 	struct thread *donor = thread_current();
 	struct lock *lock = donor->waiting_lock;
 
-	if (lock != NULL && lock->holder != NULL) {
+	while (lock != NULL && lock->holder != NULL) {
 		struct thread *holder = lock->holder;
 		if (holder->priority >= donor->priority)
-			return;
+			break;
 		holder->priority = donor->priority;
 		if (holder->status == THREAD_READY) {
 			list_remove(&holder->elem);
 			list_insert_ordered(&ready_list, &holder->elem, cmp_priority, NULL);
+			break;
 		}
+		lock = holder->waiting_lock;
 	}
 }
 
