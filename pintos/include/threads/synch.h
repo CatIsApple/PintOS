@@ -19,7 +19,8 @@ void sema_self_test (void);
 
 /* Lock. */
 struct lock {
-	struct thread *holder;      /* Thread holding lock (for debugging). */
+	struct thread *holder;      /* Thread holding the lock. */
+	struct list_elem held_elem; /* Element in the holder's held_locks. */
 	struct semaphore semaphore; /* Binary semaphore controlling access. */
 };
 

@@ -90,7 +90,10 @@ struct thread {
 	tid_t tid;                          /* Thread identifier. */
 	enum thread_status status;          /* Thread state. */
 	char name[16];                      /* Name (for debugging purposes). */
-	int priority;                       /* Priority. */
+	int priority;                       /* Effective scheduling priority. */
+	int base_priority;                  /* Priority without donations. */
+	struct list held_locks;             /* Locks contributing donations. */
+	struct lock *waiting_lock;          /* Lock currently blocking this thread. */
 
 	/* Shared between thread.c and synch.c. */
 	struct list_elem elem;              /* List element. */
@@ -136,6 +139,8 @@ void thread_yield (void);
 
 int thread_get_priority (void);
 void thread_set_priority (int);
+void thread_donate_priority (void);
+void thread_refresh_priority (void);
 void thread_preempt_if_needed (void);
 
 int thread_get_nice (void);

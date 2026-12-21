@@ -326,6 +326,46 @@ void thread_yield(void)
 	intr_set_level(old_level);
 }
 
+/* 현재 스레드가 기다리는 락의 소유자에게 우선순위를 기부한다. */
+void thread_donate_priority(void)
+{
+	ASSERT(intr_get_level() == INTR_OFF);
+	struct thread *donor = thread_current();
+	struct lock *lock = donor->waiting_lock;
+
+	if (lock != NULL && lock->holder != NULL) {
+		struct thread *holder = lock->holder;
+		if (holder->priority >= donor->priority)
+			return;
+		holder->priority = donor->priority;
+		if (holder->status == THREAD_READY) {
+			list_remove(&holder->elem);
+			list_insert_ordered(&ready_list, &holder->elem, cmp_priority, NULL);
+		}
+	}
+}
+
+/* 기부를 별도로 복사하지 않고 보유 중인 락의 실제 대기자만 반영한다. */
+void thread_refresh_priority(void)
+{
+	ASSERT(intr_get_level() == INTR_OFF);
+	if (thread_mlfqs)
+		return;
+
+	struct thread *curr = thread_current();
+	curr->priority = curr->base_priority;
+	for (struct list_elem *e = list_begin(&curr->held_locks);
+	     e != list_end(&curr->held_locks); e = list_next(e)) {
+		struct lock *lock = list_entry(e, struct lock, held_elem);
+		struct list *waiters = &lock->semaphore.waiters;
+		for (struct list_elem *w = list_begin(waiters); w != list_end(waiters); w = list_next(w)) {
+			struct thread *waiter = list_entry(w, struct thread, elem);
+			if (waiter->priority > curr->priority)
+				curr->priority = waiter->priority;
+		}
+	}
+}
+
 /* 우선순위 변경이나 대기 해제 후 최고 우선순위의 준비 스레드에 양보한다. */
 void thread_preempt_if_needed(void)
 {
@@ -346,7 +386,8 @@ void thread_set_priority(int new_priority)
 	if (thread_mlfqs)
 		return;
 	enum intr_level old_level = intr_disable();
-	thread_current()->priority = new_priority;
+	thread_current()->base_priority = new_priority;
+	thread_refresh_priority();
 	thread_preempt_if_needed();
 	intr_set_level(old_level);
 }
@@ -494,7 +535,8 @@ init_thread(struct thread *t, const char *name, int priority)
 	t->status = THREAD_BLOCKED;
 	strlcpy(t->name, name, sizeof t->name);
 	t->tf.rsp = (uint64_t)t + PGSIZE - sizeof(void *);
-	t->priority = priority;
+	t->priority = t->base_priority = priority;
+	list_init(&t->held_locks);
 	t->magic = THREAD_MAGIC;
 }
 
